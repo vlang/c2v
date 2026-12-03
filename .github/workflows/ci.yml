@@ -3,9 +3,14 @@ name: CI
 on:
   workflow_dispatch:
   push:
-    paths-ignore: ["**/*.md", '^\.*', "LICENSE"]
-  pull_request:
-    paths-ignore: ["**/*.md", '^\.*', "LICENSE"]
+    paths-ignore:
+    - "**/*.md"
+    - "^\\.*"
+    - LICENSE
+    branches-ignore:
+    - master
+    tags:
+    - "**"
 
 jobs:
   build:
