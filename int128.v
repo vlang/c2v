@@ -9,7 +9,7 @@ import os
 // layout as the C type on little-endian targets) and their operators to the
 // helper functions below.
 
-const int128_helpers_source = '// 128-bit integers (C `__int128`)
+const int128_helpers_source = "// 128-bit integers (C `__int128`)
 struct C2vU128 {
 mut:
 	lo u64
@@ -184,7 +184,93 @@ fn c2v_i128_to_f64(a C2vU128) f64 {
 	return c2v_u128_to_f64(a)
 }
 
-'
+fn c2v_u128_from_f64(v f64) C2vU128 {
+	if v <= 0.0 {
+		return C2vU128{}
+	}
+	two64 := 18446744073709551616.0
+	if v < two64 {
+		return C2vU128{
+			lo: u64(v)
+		}
+	}
+	hi := u64(v / two64)
+	rem := v - f64(hi) * two64
+	lo := if rem > 0.0 { u64(rem) } else { u64(0) }
+	return C2vU128{
+		lo: lo
+		hi: hi
+	}
+}
+
+fn c2v_i128_from_f64(v f64) C2vU128 {
+	if v < 0.0 {
+		return c2v_u128_neg(c2v_u128_from_f64(-v))
+	}
+	return c2v_u128_from_f64(v)
+}
+
+fn c2v_u128_divmod(a C2vU128, b C2vU128) (C2vU128, C2vU128) {
+	if c2v_u128_is_zero(b) {
+		panic('integer divide by zero')
+	}
+	if c2v_u128_cmp(a, b) < 0 {
+		return C2vU128{}, a
+	}
+	if b.hi == 0 && a.hi == 0 {
+		return C2vU128{
+			lo: a.lo / b.lo
+		}, C2vU128{
+			lo: a.lo % b.lo
+		}
+	}
+	mut q := C2vU128{}
+	mut r := C2vU128{}
+	for i := 127; i >= 0; i-- {
+		r = c2v_u128_shl(r, 1)
+		bit := if i >= 64 { (a.hi >> (i - 64)) & 1 } else { (a.lo >> i) & 1 }
+		r.lo |= bit
+		if c2v_u128_cmp(r, b) >= 0 {
+			r = c2v_u128_sub(r, b)
+			if i >= 64 {
+				q.hi |= u64(1) << (i - 64)
+			} else {
+				q.lo |= u64(1) << i
+			}
+		}
+	}
+	return q, r
+}
+
+fn c2v_u128_div(a C2vU128, b C2vU128) C2vU128 {
+	q, _ := c2v_u128_divmod(a, b)
+	return q
+}
+
+fn c2v_u128_mod(a C2vU128, b C2vU128) C2vU128 {
+	_, r := c2v_u128_divmod(a, b)
+	return r
+}
+
+fn c2v_i128_div(a C2vU128, b C2vU128) C2vU128 {
+	neg_a := i64(a.hi) < 0
+	neg_b := i64(b.hi) < 0
+	abs_a := if neg_a { c2v_u128_neg(a) } else { a }
+	abs_b := if neg_b { c2v_u128_neg(b) } else { b }
+	q := c2v_u128_div(abs_a, abs_b)
+	return if neg_a != neg_b { c2v_u128_neg(q) } else { q }
+}
+
+fn c2v_i128_mod(a C2vU128, b C2vU128) C2vU128 {
+	neg_a := i64(a.hi) < 0
+	neg_b := i64(b.hi) < 0
+	abs_a := if neg_a { c2v_u128_neg(a) } else { a }
+	abs_b := if neg_b { c2v_u128_neg(b) } else { b }
+	r := c2v_u128_mod(abs_a, abs_b)
+	return if neg_a { c2v_u128_neg(r) } else { r }
+}
+
+"
 
 fn mentions_int128(t AstJsonType) bool {
 	return t.qualified.contains('int128') || t.desugared_qualified.contains('int128')
@@ -264,6 +350,15 @@ fn (mut c C2V) int128_expr(node &Node) bool {
 				c.expr(source)
 				c.gen('))')
 			}
+			'FloatingToIntegral' {
+				if result_kind == 0 {
+					return false
+				}
+				helper := if result_kind < 0 { 'c2v_i128_from_f64' } else { 'c2v_u128_from_f64' }
+				c.gen('${helper}(f64(')
+				c.expr(source)
+				c.gen('))')
+			}
 			'LValueToRValue', 'NoOp' {
 				c.expr(source)
 			}
@@ -277,13 +372,15 @@ fn (mut c C2V) int128_expr(node &Node) bool {
 		lhs := node.inner[0]
 		rhs := node.inner[1]
 		lhs_kind := node_int128_kind(lhs)
-		if lhs_kind == 0 && node_int128_kind(rhs) == 0 {
+		rhs_kind := node_int128_kind(rhs)
+		if lhs_kind == 0 && rhs_kind == 0 {
 			return false
 		}
 		c.ensure_int128_helpers()
 		op := node.opcode
 		if op in ['==', '!=', '<', '>', '<=', '>='] {
-			helper := if lhs_kind < 0 { 'c2v_i128_cmp' } else { 'c2v_u128_cmp' }
+			effective_kind := if lhs_kind != 0 { lhs_kind } else { rhs_kind }
+			helper := if effective_kind < 0 { 'c2v_i128_cmp' } else { 'c2v_u128_cmp' }
 			c.gen('${helper}(')
 			c.expr(lhs)
 			c.gen(', ')
@@ -334,6 +431,12 @@ fn (mut c C2V) gen_int128_operation(op string, lhs Node, rhs Node, kind int) {
 		'+' { 'c2v_u128_add' }
 		'-' { 'c2v_u128_sub' }
 		'*' { 'c2v_u128_mul' }
+		'/' {
+			if kind < 0 { 'c2v_i128_div' } else { 'c2v_u128_div' }
+		}
+		'%' {
+			if kind < 0 { 'c2v_i128_mod' } else { 'c2v_u128_mod' }
+		}
 		'&' { 'c2v_u128_and' }
 		'|' { 'c2v_u128_or' }
 		'^' { 'c2v_u128_xor' }
