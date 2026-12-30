@@ -974,31 +974,39 @@ fn (mut c C2V) save() {
 		}
 		c_fn_decls.write_string('\n')
 	}
-	mut preamble_insert := ''
-	preamble_insert += c_fn_decls.str()
+	c_fn_decls_str := c_fn_decls.str()
+	mut preamble := strings.new_builder(1024)
+	if c_fn_decls_str.len > 0 {
+		preamble.write_string(c_fn_decls_str)
+	}
+	mut ext_fn_decls := strings.new_builder(256)
 	if !c.is_dir && c.external_c_fn_declarations.len > 0 {
 		mut external_fn_names := c.external_c_fn_declarations.keys()
 		external_fn_names.sort()
-		preamble_insert += '// C-linkage functions supplied by external libraries\n'
+		ext_fn_decls.write_string('// C-linkage functions supplied by external libraries\n')
 		for name in external_fn_names {
 			if name !in c.system.declaring_headers {
-				preamble_insert += '@[c_extern]\n'
+				ext_fn_decls.write_string('@[c_extern]\n')
 			}
-			preamble_insert += c.external_c_fn_declaration(name) + '\n'
+			ext_fn_decls.write_string(c.external_c_fn_declaration(name))
+			ext_fn_decls.write_u8(`\n`)
 		}
-		preamble_insert += '\n'
+		ext_fn_decls.write_u8(`\n`)
+	}
+	ext_fn_decls_str := ext_fn_decls.str()
+	if ext_fn_decls_str.len > 0 {
+		preamble.write_string(ext_fn_decls_str)
 	}
 	if !c.is_dir {
 		// The function declarations above can be the only users of a record.
-		preamble_insert += c.external_surface_declarations(preamble_insert + s, c.project_additional_flags)
+		preamble.write_string(c.external_surface_declarations(c_fn_decls_str + ext_fn_decls_str + s,
+			c.project_additional_flags))
 	}
 	if !c.is_dir && s.contains('c2v_builtin_trap()') {
-		preamble_insert += "fn c2v_builtin_trap() { panic('C __builtin_trap') }\n\n"
+		preamble.write_string("fn c2v_builtin_trap() { panic('C __builtin_trap') }\n\n")
 	}
 	if !c.is_dir && (s.contains('c2v_builtin_bswap16(') || s.contains('c2v_builtin_bswap32(')) {
-		mut bswap_helpers := strings.new_builder(320)
-		write_c2v_bswap_helpers(mut bswap_helpers)
-		preamble_insert += bswap_helpers.str()
+		write_c2v_bswap_helpers(mut preamble)
 	}
 	threads_key := 'gc_threads:${os.dir(c.outv)}'
 	if s.contains('c2v_gc_register_thread()') && !c.threads_support_in_globals()
@@ -1007,38 +1015,43 @@ fn (mut c C2V) save() {
 		if !c.split_files {
 			write_c2v_threads_header(os.dir(c.outv))
 		}
-		preamble_insert += c2v_threads_source() + '\n'
+		preamble.write_string(c2v_threads_source())
+		preamble.write_u8(`\n`)
 	}
 	alloca_helpers_key := 'alloca_helpers:${os.dir(c.outv)}'
 	if s.contains('c2v_alloca(') && !c.va_list_helpers_in_globals()
 		&& alloca_helpers_key !in c.generated_declarations {
 		c.generated_declarations[alloca_helpers_key] = true
-		preamble_insert += c2v_alloca_source() + '\n'
+		preamble.write_string(c2v_alloca_source())
+		preamble.write_u8(`\n`)
 	}
 	va_list_helpers_key := 'cpp_va_list_helpers:${os.dir(c.outv)}'
 	if c.is_cpp && (s.contains('C2vVaList') || s.contains('c2v_va_'))
 		&& !c.va_list_helpers_in_globals() && va_list_helpers_key !in c.generated_declarations {
 		c.generated_declarations[va_list_helpers_key] = true
-		preamble_insert += c2v_va_list_source() + '\n'
+		preamble.write_string(c2v_va_list_source())
+		preamble.write_u8(`\n`)
 	}
 	va_list_decl_key := 'cpp_va_list_decl:${os.dir(c.outv)}'
 	if s.contains('C.va_list') && va_list_decl_key !in c.generated_declarations {
 		c.generated_declarations[va_list_decl_key] = true
-		preamble_insert += '@[typedef]\nstruct C.va_list {}\n\n'
+		preamble.write_string('@[typedef]\nstruct C.va_list {}\n\n')
 	}
 	if !c.is_dir && (s.contains('c2v_pointer_postfix(') || s.contains('c2v_pointer_prefix(')) {
-		mut pointer_helpers := strings.new_builder(320)
-		write_c2v_pointer_update_helpers(mut pointer_helpers)
-		preamble_insert += pointer_helpers.str()
+		write_c2v_pointer_update_helpers(mut preamble)
 	}
 	if c.local_type_declarations.len > 0 {
-		preamble_insert += c.local_type_declarations.join('') + '\n'
+		for decl in c.local_type_declarations {
+			preamble.write_string(decl)
+		}
+		preamble.write_u8(`\n`)
 	}
+	mut preamble_insert := preamble.str()
 	// Aliases can name other aliases (`fn (voidptr) C2vFn_...`): repeat until
 	// every alias is declared.
 	mut alias_scan := preamble_insert + s
 	for {
-		mut added := ''
+		mut added := strings.new_builder(128)
 		for alias in returned_fn_type_aliases(alias_scan) {
 			alias_key := 'returned_fn_alias:${alias}:' + (if c.is_dir {
 				c.project_output_root
@@ -1047,14 +1060,16 @@ fn (mut c C2V) save() {
 			})
 			if alias_key !in c.generated_declarations {
 				c.generated_declarations[alias_key] = true
-				added += alias + '\n\n'
+				added.write_string(alias)
+				added.write_string('\n\n')
 			}
 		}
-		if added == '' {
+		added_str := added.str()
+		if added_str == '' {
 			break
 		}
-		preamble_insert += added
-		alias_scan = added
+		preamble_insert += added_str
+		alias_scan = added_str
 	}
 	if c.external_types.len > 0 {
 		mut ext_names := c.external_types.keys()
@@ -1084,10 +1099,9 @@ fn (mut c C2V) save() {
 				external_decls.write_string('struct C.' + ext_type + ' {}\n')
 			}
 		}
-		mut external_s := external_decls.str()
+		external_s := external_decls.str()
 		if external_s != '' {
-			external_s += '\n'
-			preamble_insert += external_s
+			preamble_insert += external_s + '\n'
 		}
 	}
 	if preamble_insert.len > 0 {
@@ -3509,6 +3523,11 @@ fn (mut c2v C2V) add_file(ast_path string, outv string, c_file string) ! {
 			panic(err)
 		}
 	}
+	if c2v.out.len == 0 {
+		// Pre-size the output builder from the source size to avoid repeated buffer growth.
+		out_cap := if c2v.source_text.len * 2 > 4096 { c2v.source_text.len * 2 } else { 4096 }
+		c2v.out = strings.new_builder(out_cap)
+	}
 	if !c2v.single_fn_def {
 		c2v.genln('@[translated]')
 		// Predeclared identifiers
@@ -3830,54 +3849,61 @@ fn (mut c C2V) fn_call(mut node Node) {
 	// vprintln(expr.str())
 	// Clean up macos builtin fn names
 	// $if macos
-	is_memcpy := c.cur_out_line.contains('__builtin___memcpy_chk')
-		|| c.cur_out_line.contains('builtin___memcpy_chk')
-	is_memmove := c.cur_out_line.contains('__builtin___memmove_chk')
-		|| c.cur_out_line.contains('builtin___memmove_chk')
-	is_memset := c.cur_out_line.contains('__builtin___memset_chk')
-		|| c.cur_out_line.contains('builtin___memset_chk')
-	if is_memcpy {
-		c.cur_out_line = c.cur_out_line.replace('__builtin___memcpy_chk', 'C.memcpy')
-		c.cur_out_line = c.cur_out_line.replace('c_builtin___memcpy_chk', 'C.memcpy')
-		c.cur_out_line = c.cur_out_line.replace('builtin___memcpy_chk', 'C.memcpy')
-	}
-	if is_memmove {
-		c.cur_out_line = c.cur_out_line.replace('__builtin___memmove_chk', 'C.memmove')
-		c.cur_out_line = c.cur_out_line.replace('c_builtin___memmove_chk', 'C.memmove')
-		c.cur_out_line = c.cur_out_line.replace('builtin___memmove_chk', 'C.memmove')
-	}
-	if is_memset {
-		c.cur_out_line = c.cur_out_line.replace('__builtin___memset_chk', 'C.memset')
-		c.cur_out_line = c.cur_out_line.replace('c_builtin___memset_chk', 'C.memset')
-		c.cur_out_line = c.cur_out_line.replace('builtin___memset_chk', 'C.memset')
-	}
-	if c.cur_out_line.contains('builtin_memcpy') {
-		c.cur_out_line = c.cur_out_line.replace('builtin_memcpy', 'C.memcpy')
-	}
-	if c.cur_out_line.contains('__builtin_alloca') {
-		c.cur_out_line = c.cur_out_line.replace('__builtin_alloca', 'builtin_alloca')
-	}
-	if c.cur_out_line.contains('__builtin_va_start') {
-		c.cur_out_line = c.cur_out_line.replace('__builtin_va_start', 'builtin_va_start')
-	}
-	if c.cur_out_line.contains('__builtin_va_end') {
-		c.cur_out_line = c.cur_out_line.replace('__builtin_va_end', 'builtin_va_end')
-	}
-	emitted_builtin_name := c.cur_out_line[callee_start..].trim_space()
-	if emitted_builtin_name in ['__builtin_bswap16', 'builtin_bswap16', 'c_builtin_bswap16',
-		'_OSSwapInt16', 'os_swap_int16'] {
-		c.cur_out_line = c.cur_out_line[..callee_start] + 'c2v_builtin_bswap16'
-	} else if emitted_builtin_name in ['__builtin_bswap32', 'builtin_bswap32', 'c_builtin_bswap32',
-		'_OSSwapInt32', 'os_swap_int32'] {
-		c.cur_out_line = c.cur_out_line[..callee_start] + 'c2v_builtin_bswap32'
-	}
-	emitted_builtin_name_after_bswap := c.cur_out_line[callee_start..].trim_space()
-	if emitted_builtin_name_after_bswap in ['__builtin_trap', 'builtin_trap', 'c_builtin_trap'] {
-		c.cur_out_line = c.cur_out_line[..callee_start] + 'c2v_builtin_trap'
-	}
-	if c.cur_out_line.contains('memset') {
-		vprintln('!! ${c.cur_out_line}')
-		c.cur_out_line = c.cur_out_line.replace('memset(', 'C.memset(').replace('C.C.memset(', 'C.memset(')
+	mut callee_part := c.cur_out_line[callee_start..]
+	mut is_memcpy := false
+	mut is_memmove := false
+	mut is_memset := false
+	if callee_part.contains('builtin') || callee_part.contains('memset') || callee_part.contains('swap') {
+		is_memcpy = callee_part.contains('__builtin___memcpy_chk')
+			|| callee_part.contains('builtin___memcpy_chk')
+		is_memmove = callee_part.contains('__builtin___memmove_chk')
+			|| callee_part.contains('builtin___memmove_chk')
+		is_memset = callee_part.contains('__builtin___memset_chk')
+			|| callee_part.contains('builtin___memset_chk')
+		if is_memcpy {
+			callee_part = callee_part.replace('__builtin___memcpy_chk', 'C.memcpy')
+			callee_part = callee_part.replace('c_builtin___memcpy_chk', 'C.memcpy')
+			callee_part = callee_part.replace('builtin___memcpy_chk', 'C.memcpy')
+		}
+		if is_memmove {
+			callee_part = callee_part.replace('__builtin___memmove_chk', 'C.memmove')
+			callee_part = callee_part.replace('c_builtin___memmove_chk', 'C.memmove')
+			callee_part = callee_part.replace('builtin___memmove_chk', 'C.memmove')
+		}
+		if is_memset {
+			callee_part = callee_part.replace('__builtin___memset_chk', 'C.memset')
+			callee_part = callee_part.replace('c_builtin___memset_chk', 'C.memset')
+			callee_part = callee_part.replace('builtin___memset_chk', 'C.memset')
+		}
+		if callee_part.contains('builtin_memcpy') {
+			callee_part = callee_part.replace('builtin_memcpy', 'C.memcpy')
+		}
+		if callee_part.contains('__builtin_alloca') {
+			callee_part = callee_part.replace('__builtin_alloca', 'builtin_alloca')
+		}
+		if callee_part.contains('__builtin_va_start') {
+			callee_part = callee_part.replace('__builtin_va_start', 'builtin_va_start')
+		}
+		if callee_part.contains('__builtin_va_end') {
+			callee_part = callee_part.replace('__builtin_va_end', 'builtin_va_end')
+		}
+		emitted_builtin_name := callee_part.trim_space()
+		if emitted_builtin_name in ['__builtin_bswap16', 'builtin_bswap16', 'c_builtin_bswap16',
+			'_OSSwapInt16', 'os_swap_int16'] {
+			callee_part = 'c2v_builtin_bswap16'
+		} else if emitted_builtin_name in ['__builtin_bswap32', 'builtin_bswap32', 'c_builtin_bswap32',
+			'_OSSwapInt32', 'os_swap_int32'] {
+			callee_part = 'c2v_builtin_bswap32'
+		}
+		if callee_part.trim_space() in ['__builtin_trap', 'builtin_trap', 'c_builtin_trap'] {
+			callee_part = 'c2v_builtin_trap'
+		}
+		if callee_part.contains('memset') {
+			vprintln('!! ${c.cur_out_line[..callee_start]}${callee_part}')
+			callee_part = callee_part.replace('memset(', 'C.memset(').replace('C.C.memset(',
+				'C.memset(')
+		}
+		c.cur_out_line = c.cur_out_line[..callee_start] + callee_part
 	}
 	// Recovered C++ macro calls, notably assertion expansions, can
 	// leave Clang with a CallExpr whose callee lowers to nothing. Without this
@@ -13801,7 +13827,8 @@ fn (mut c C2V) expr_node(_node &Node) string {
 		return ''
 	}
 	if !c.is_cpp && (mentions_int128(node.ast_type)
-		|| (node.inner.len > 0 && mentions_int128(node.inner[0].ast_type))) && c.int128_expr(node) {
+		|| (node.inner.len > 0 && mentions_int128(node.inner[0].ast_type))
+		|| (node.inner.len > 1 && mentions_int128(node.inner[1].ast_type))) && c.int128_expr(node) {
 		return ''
 	}
 	// Just gen a number
